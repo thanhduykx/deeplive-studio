@@ -1,5 +1,6 @@
 import os
 import sys
+import tempfile
 # single thread doubles cuda performance - needs to be set before torch import
 if any(arg.startswith('--execution-provider') for arg in sys.argv):
     os.environ['OMP_NUM_THREADS'] = '6'
@@ -53,7 +54,7 @@ def parse_args() -> None:
     program.add_argument('--mouth-mask', help='mask the mouth region', dest='mouth_mask', action='store_true', default=False)
     program.add_argument('--video-encoder', help='adjust output video encoder', dest='video_encoder', default='libx264', choices=['libx264', 'libx265', 'libvpx-vp9'])
     program.add_argument('--video-quality', help='adjust output video quality', dest='video_quality', type=int, default=18, choices=range(52), metavar='[0-51]')
-    program.add_argument('-l', '--lang', help='Ui language', default="en")
+    program.add_argument('-l', '--lang', help='UI language (en or vi; otherwise saved preference)', default=None)
     program.add_argument('--live-mirror', help='The live camera display as you see it in the front-facing camera frame', dest='live_mirror', action='store_true', default=False)
     program.add_argument('--live-resizable', help='The live camera frame is resizable', dest='live_resizable', action='store_true', default=False)
     program.add_argument('--max-memory', help='maximum amount of RAM in GB', dest='max_memory', type=int, default=suggest_max_memory())
@@ -214,6 +215,58 @@ def update_status(message: str, scope: str = 'DLC.CORE') -> None:
     if not modules.globals.headless:
         ui.update_status(message)
 
+def _export_image(start_time: float) -> None:
+    """Publish the completed image only after every selected processor succeeds."""
+    import time
+
+    source = modules.globals.source_path
+    target = modules.globals.target_path
+    output = modules.globals.output_path
+    staging = None
+    try:
+        if not output:
+            raise ValueError("No output file selected")
+        output = os.path.abspath(output)
+        for path in (source, target):
+            if not path:
+                continue
+            same_path = os.path.normcase(os.path.realpath(path)) == os.path.normcase(os.path.realpath(output))
+            same_file = os.path.exists(output) and os.path.isfile(path) and os.path.samefile(path, output)
+            if same_path or same_file:
+                update_status('Choose an output file different from the source and target')
+                return
+        suffix = os.path.splitext(output)[1].lower()
+        if suffix not in modules.globals.IMAGE_EXTENSIONS:
+            update_status('Unsupported output file format')
+            return
+        descriptor, staging = tempfile.mkstemp(prefix='.dlc-', suffix=suffix, dir=os.path.dirname(output))
+        os.close(descriptor)
+        current_input = target
+        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
+            update_status('Progressing...', frame_processor.NAME)
+            try:
+                if not frame_processor.process_image(source, current_input, staging):
+                    update_status('Processing to image failed!')
+                    return
+                current_input = staging
+            finally:
+                release_resources()
+        if current_input != staging or os.path.getsize(staging) == 0:
+            update_status('Processing to image failed!')
+            return
+        os.replace(staging, output)
+        staging = None
+        update_status(f'Processing to image succeed! (Time: {time.time() - start_time:.2f}s)')
+    except Exception as exc:
+        update_status(f'Processing failed: {exc}')
+    finally:
+        if staging is not None:
+            try:
+                os.remove(staging)
+            except OSError:
+                pass
+
+
 def start() -> None:
     """Start processing with performance monitoring."""
     import time
@@ -229,19 +282,7 @@ def start() -> None:
     if has_image_extension(modules.globals.target_path):
         if modules.globals.nsfw_filter and ui.check_and_ignore_nsfw(modules.globals.target_path, destroy):
             return
-        try:
-            shutil.copy2(modules.globals.target_path, modules.globals.output_path)
-        except Exception as e:
-            print("Error copying file:", str(e))
-        for frame_processor in get_frame_processors_modules(modules.globals.frame_processors):
-            update_status('Progressing...', frame_processor.NAME)
-            frame_processor.process_image(modules.globals.source_path, modules.globals.output_path, modules.globals.output_path)
-            release_resources()
-        if is_image(modules.globals.target_path):
-            elapsed = time.time() - start_time
-            update_status(f'Processing to image succeed! (Time: {elapsed:.2f}s)')
-        else:
-            update_status('Processing to image failed!')
+        _export_image(start_time)
         return
     
     # process image to videos

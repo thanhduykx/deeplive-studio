@@ -223,13 +223,16 @@ def process_video_in_memory(source_path: str, target_path: str, fps: float) -> b
     # --- Attempt pipeline (hw encoder first, then sw fallback) ---
     encoders_to_try = [(encoder, encoder_options)]
     if is_hw_encoder:
-        # Software fallback
-        sw_encoder = 'libx264'
+        # Retain the user's selected codec if the hardware encoder fails.
+        sw_encoder = modules.globals.video_encoder
         sw_options = [
             '-preset', 'medium',
             '-crf', str(modules.globals.video_quality),
-            '-tune', 'film',
         ]
+        if sw_encoder == 'libx265':
+            sw_options.extend(['-x265-params', 'log-level=error'])
+        else:
+            sw_options.extend(['-tune', 'film'])
         encoders_to_try.append((sw_encoder, sw_options))
 
     for attempt, (enc, enc_opts) in enumerate(encoders_to_try):

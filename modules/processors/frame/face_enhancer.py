@@ -431,15 +431,17 @@ def process_frames(
 
 def process_image(
     source_path: str | None, target_path: str, output_path: str
-) -> None:
+) -> bool:
     """Processes a single image file."""
     target_frame = imread_unicode(target_path)
     if target_frame is None:
         print(f"{NAME}: Error: Failed to read target image {target_path}")
-        return
+        return False
     result_frame = process_frame(None, target_frame)
-    imwrite_unicode(output_path, result_frame)
+    if not imwrite_unicode(output_path, result_frame):
+        return False
     print(f"{NAME}: Enhanced image saved to {output_path}")
+    return True
 
 
 def process_video(

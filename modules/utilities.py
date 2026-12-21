@@ -132,8 +132,8 @@ def create_video(target_path: str, fps: float = 30.0) -> bool:
                 "-qp_i", str(modules.globals.video_quality),
                 "-qp_p", str(modules.globals.video_quality),
             ]
-    else:
-        # CPU encoding with optimized settings
+    if encoder in ('libx264', 'libx265', 'libvpx-vp9'):
+        # Software codecs still need quality options when inference uses a GPU.
         if encoder == 'libx264':
             encoder_options = [
                 "-preset", "medium",  # Balance speed/quality

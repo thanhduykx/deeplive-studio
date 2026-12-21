@@ -324,7 +324,8 @@ class RandomFaceDownloadTest(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(target) and os.remove(target))
         modules.globals.source_path = target
 
-        stub = type("Stub", (), {"source_label": self._Label()})()
+        stub = unittest.mock.Mock()
+        stub.source_label = self._Label()
         # Claims to be an image, but the bytes do not decode.
         bad = self._Response(b"<!DOCTYPE html><html>not an image</html>")
         with patch.object(ui.requests, "get", lambda *_a, **_kw: bad):
@@ -334,6 +335,7 @@ class RandomFaceDownloadTest(unittest.TestCase):
             self.assertEqual(handle.read(), good, "the image in use was overwritten")
         self.assertEqual(modules.globals.source_path, target)
         self.assertFalse(os.path.exists(staging), "staging file was left behind")
+        stub.set_status.assert_called_once_with("Could not download a random face. Try again later.")
 
     def test_successful_download_replaces_the_image(self):
         import tempfile
@@ -341,13 +343,15 @@ class RandomFaceDownloadTest(unittest.TestCase):
         self.addCleanup(lambda: os.path.exists(target) and os.remove(target))
         fresh = self._good_jpeg()
 
-        stub = type("Stub", (), {"source_label": self._Label()})()
+        stub = unittest.mock.Mock()
+        stub.source_label = self._Label()
         with patch.object(ui.requests, "get", lambda *_a, **_kw: self._Response(fresh)):
             ui.MainWindow._on_random_face(stub)
 
         self.assertEqual(modules.globals.source_path, target)
         with open(target, "rb") as handle:
             self.assertEqual(handle.read(), fresh)
+        stub.set_status.assert_called_once_with("Random face selected")
 
 
 class AsyncSwapWorkerTest(unittest.TestCase):

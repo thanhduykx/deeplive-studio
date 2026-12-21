@@ -30,6 +30,24 @@ By using this software, you agree to these terms and commit to using it in a man
 
 Users are expected to use this software responsibly and legally. If using a real person's face, obtain their consent and clearly label any output as a deepfake when sharing online. We are not responsible for end-user actions.
 
+## English / Tiếng Việt
+
+- Use the language selector in the application header to switch between English and Vietnamese immediately. Your choice, camera settings, face opacity and sharpness are saved locally.
+- Chọn **Tiếng Việt** hoặc **English** ở đầu cửa sổ để đổi ngôn ngữ ngay. Ứng dụng tự lưu lựa chọn ngôn ngữ cùng thiết lập camera, độ hòa trộn và độ sắc nét khi bạn đóng app.
+- The desktop layout uses two columns on larger windows and a scrollable single column on smaller ones. You can drag and drop media, clear either selection, adjust video encoding quality, and stop the live camera from its preview or the main window. Image and video exports run in the background.
+
+For a Windows NVIDIA installation, run the following commands in the project folder with Python 3.13 or later:
+
+```powershell
+python -m venv venv
+venv\Scripts\python.exe -m pip install -r requirements.txt
+venv\Scripts\python.exe -m pip install -r requirements-cuda.txt
+venv\Scripts\python.exe -m pip install --force-reinstall --no-deps onnxruntime-gpu==1.30.0
+venv\Scripts\python.exe run.py --execution-provider cuda
+```
+
+The final runtime installation ensures the GPU binaries take precedence over the CPU binaries required by InsightFace. The NVIDIA driver must support CUDA 13.2. To explicitly start the interface in English, add `--lang en`; for Vietnamese, use `--lang vi`.
+
 ## Pre-built Deep-Live-Cam 2.9 Ultimate!
 
 <p align="center">
