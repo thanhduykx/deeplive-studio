@@ -1,4 +1,4 @@
-"""PySide6 UI for Deep-Live-Cam.
+"""PySide6 UI for DeepLive Studio.
 
 Public API kept stable for the rest of the codebase:
     init(start, destroy, lang) -> _Window
@@ -76,6 +76,15 @@ from modules.utilities import (
     is_video,
 )
 from modules import imread_unicode
+from modules.live_tracker import LiveFaceTracker
+from modules.phone_bridge import (
+    PHONE_CAMERA_INDEX,
+    PhoneBridgeServer,
+    PhoneVideoCapturer,
+    generate_qr_png_bytes,
+    get_phone_bridge,
+    list_lan_ips,
+)
 from modules.platform_info import accelerator_label
 from modules.video_capture import VideoCapturer
 
@@ -205,6 +214,7 @@ WORKER_SHUTDOWN_GRACE_MS = 30000
 ASYNC_SWAP_FACE_LOSS_GRACE_S = 0.5
 _MAPPER: Optional["MapperDialog"] = None
 _LIVE_MAPPER: Optional["LiveMapperDialog"] = None
+_PHONE_DIALOG: Optional["PhoneConnectDialog"] = None
 _LANG: Optional[LanguageManager] = None
 _BRIDGE: Optional["_UIBridge"] = None
 
@@ -288,10 +298,11 @@ def fit_image_to_size(image, width: int, height: int):
 
 
 def _bgr_to_qpixmap(bgr: np.ndarray) -> QPixmap:
-    """Zero-copy BGR ndarray → QPixmap."""
+    """BGR ndarray → QPixmap without intermediate RGB conversion."""
     h, w = bgr.shape[:2]
-    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
-    qimg = QImage(rgb.data, w, h, w * 3, QImage.Format.Format_RGB888).copy()
+    if not bgr.flags["C_CONTIGUOUS"]:
+        bgr = np.ascontiguousarray(bgr)
+    qimg = QImage(bgr.data, w, h, bgr.strides[0], QImage.Format.Format_BGR888)
     return QPixmap.fromImage(qimg)
 
 
@@ -351,6 +362,7 @@ def save_switch_states():
         "fp_ui": modules.globals.fp_ui,
         "show_fps": modules.globals.show_fps,
         "live_async_swap": modules.globals.live_async_swap,
+        "live_smooth_tracking": modules.globals.live_smooth_tracking,
         "mouth_mask": modules.globals.mouth_mask,
         "show_mouth_mask_box": modules.globals.show_mouth_mask_box,
         "mouth_mask_size": modules.globals.mouth_mask_size,
@@ -414,7 +426,8 @@ def load_switch_states():
         modules.globals.fp_ui = {name: enhancers.get(name) is True for name in
                                  ("face_enhancer", "face_enhancer_gpen256", "face_enhancer_gpen512")}
         modules.globals.show_fps = state.get("show_fps", False)
-        modules.globals.live_async_swap = state.get("live_async_swap", False)
+        modules.globals.live_async_swap = state.get("live_async_swap", True)
+        modules.globals.live_smooth_tracking = state.get("live_smooth_tracking", True)
         # Mouth mask always starts disabled (slider at 0) on launch,
         # regardless of the persisted value — enable it explicitly each session.
         modules.globals.mouth_mask_size = 0.0
@@ -449,6 +462,7 @@ class _UIBridge(QObject):
     """Single QObject that owns cross-thread signals."""
 
     statusChanged = Signal(str)
+    phoneSourceUploaded = Signal(str)
 
 
 class _ExportWorker(QThread):
@@ -691,10 +705,10 @@ class MainWindow(QMainWindow):
         self._refresh_media_info()
         self._refresh_actions()
         self.set_status("Ready")
-        footer = QLabel("deeplivecam.net")
+        footer = QLabel("GitHub")
         footer.setObjectName("linkLabel")
         footer.setCursor(Qt.CursorShape.PointingHandCursor)
-        footer.mousePressEvent = lambda _e: webbrowser.open("https://deeplivecam.net")
+        footer.mousePressEvent = lambda _e: webbrowser.open("https://github.com/thanhduykx/deeplive-studio")
         self.statusBar().addPermanentWidget(footer)
         self.btn_destroy = _button("Exit")
         self.btn_destroy.setObjectName("exit")
@@ -705,7 +719,7 @@ class MainWindow(QMainWindow):
     def _build_header(self) -> QHBoxLayout:
         row = QHBoxLayout()
         details = QVBoxLayout()
-        title = QLabel("Deep-Live-Cam")
+        title = QLabel(modules.metadata.name)
         title.setObjectName("appTitle")
         details.addWidget(title)
         description = _label("Face swap studio")
@@ -1096,10 +1110,23 @@ class MainWindow(QMainWindow):
         )
         self.sw_show_fps = self._switch("show_fps", "Show FPS", "Display the frame rate in Live")
         self.sw_live_mirror = self._switch("live_mirror", "Mirror camera", "Mirror the live video horizontally")
+        self.sw_smooth_tracking = self._switch(
+            "live_smooth_tracking",
+            "Smooth tracking",
+            "Use optical flow and 1-Euro landmark smoothing between detection frames for steadier live swaps",
+        )
+        self.btn_phone_qr = _button("Connect phone (QR)")
+        _tip(
+            self.btn_phone_qr,
+            "Connect a smartphone on the same Wi-Fi via QR code as a live camera and remote monitor",
+        )
+        self.btn_phone_qr.clicked.connect(self._on_phone_qr)
         grid.addWidget(self.sw_show_fps, 3, 0, 1, 2)
         grid.addWidget(self.sw_async_swap, 3, 2, 1, 3)
-        grid.addWidget(self.sw_live_mirror, 4, 0, 1, 5)
-        grid.addWidget(self.btn_live, 5, 0, 1, 5)
+        grid.addWidget(self.sw_live_mirror, 4, 0, 1, 2)
+        grid.addWidget(self.sw_smooth_tracking, 4, 2, 1, 3)
+        grid.addWidget(self.btn_live, 5, 0, 1, 3)
+        grid.addWidget(self.btn_phone_qr, 5, 3, 1, 2)
         grid.setColumnStretch(1, 2)
         grid.setColumnStretch(3, 1)
         return card
@@ -1107,11 +1134,19 @@ class MainWindow(QMainWindow):
     def _refresh_cameras(self) -> None:
         previous = self.cb_camera.currentText()
         self._camera_indices, names = get_available_cameras()
+        self._camera_indices = list(self._camera_indices)
+        names = list(names)
+        if get_phone_bridge().is_running:
+            self._camera_indices.append(PHONE_CAMERA_INDEX)
+            names.append(_("Phone Camera (QR Local)"))
         self.cb_camera.clear()
         self.cb_camera.addItems(names if self._camera_indices else [_("No cameras found")])
         self.cb_camera.setCurrentText(previous)
         self.cb_camera.setEnabled(bool(self._camera_indices))
         self._refresh_actions()
+
+    def _on_phone_qr(self) -> None:
+        _open_phone_connect_dialog(self)
 
     def _on_resolution_change(self, idx: int) -> None:
         if 0 <= idx < len(self._resolution_options):
@@ -1620,6 +1655,87 @@ class _CaptureWorker(QThread):
                     pass
 
 
+class _AsyncFaceDetector:
+    """Background face detector so live preview never stalls on GPU detection."""
+
+    def __init__(self, detect_fn: Callable[[np.ndarray], Any]) -> None:
+        self._detect_fn = detect_fn
+        self._jobs: queue.Queue = queue.Queue(maxsize=1)
+        self._lock = threading.Lock()
+        self._has_result = False
+        self._result: Any = None
+        self._kps_at_det: Optional[np.ndarray] = None
+        self._busy = False
+        self._thread = threading.Thread(
+            target=self._run, name="DLC.ASYNC-DET", daemon=True
+        )
+        self._thread.start()
+
+    def submit(self, frame: np.ndarray, kps_at_det: np.ndarray) -> None:
+        with self._lock:
+            if self._busy:
+                return
+        try:
+            self._jobs.put_nowait((frame.copy(), kps_at_det.copy()))
+        except queue.Full:
+            pass
+
+    def take_result(self) -> Tuple[bool, Any, Optional[np.ndarray]]:
+        with self._lock:
+            if not self._has_result:
+                return False, None, None
+            self._has_result = False
+            res = self._result
+            kps = self._kps_at_det
+            self._result = None
+            self._kps_at_det = None
+            return True, res, kps
+
+    def clear(self) -> None:
+        with self._lock:
+            self._has_result = False
+            self._result = None
+            self._kps_at_det = None
+        while True:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                break
+
+    def close(self) -> None:
+        self.clear()
+        try:
+            self._jobs.put_nowait(None)
+        except queue.Full:
+            try:
+                self._jobs.get_nowait()
+            except queue.Empty:
+                pass
+            try:
+                self._jobs.put_nowait(None)
+            except queue.Full:
+                pass
+        self._thread.join(timeout=2.0)
+
+    def _run(self) -> None:
+        while True:
+            job = self._jobs.get()
+            if job is None:
+                return
+            frame, kps_at_det = job
+            with self._lock:
+                self._busy = True
+            try:
+                detected = self._detect_fn(frame)
+            except Exception:
+                detected = None
+            with self._lock:
+                self._busy = False
+                self._result = detected
+                self._kps_at_det = kps_at_det
+                self._has_result = True
+
+
 class _ProcessingWorker(QThread):
     """Pulls raw frames, runs detect/swap/enhance, pushes processed frames."""
 
@@ -1632,7 +1748,10 @@ class _ProcessingWorker(QThread):
 
     def run(self) -> None:
         frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+        last_fp_ui = dict(modules.globals.fp_ui)
+        tracker = LiveFaceTracker()
         async_swapper = None
+        async_detector = None
         face_lost_at = None
         source_image = None
         last_source_path = None
@@ -1641,6 +1760,7 @@ class _ProcessingWorker(QThread):
         fps_update_interval = 0.5
         frame_count = 0
         fps = 0.0
+        proc_ms = 0.0
         det_count = 0
         cached_target_face = None
         cached_many_faces = None
@@ -1652,6 +1772,12 @@ class _ProcessingWorker(QThread):
             except queue.Empty:
                 continue
 
+            current_fp_ui = dict(modules.globals.fp_ui)
+            if current_fp_ui != last_fp_ui:
+                frame_processors = get_frame_processors_modules(modules.globals.frame_processors)
+                last_fp_ui = current_fp_ui
+
+            t_proc_start = time.perf_counter()
             temp_frame = frame
             if modules.globals.live_mirror:
                 temp_frame = gpu_flip(temp_frame, 1)
@@ -1690,13 +1816,89 @@ class _ProcessingWorker(QThread):
                         source_image = get_one_face(source_frame)
 
                 det_count += 1
-                if det_count % det_interval == 0:
+                eff_det_interval = det_interval if modules.globals.live_smooth_tracking else 1
+                use_async_det = (
+                    not modules.globals.many_faces
+                    and modules.globals.live_async_swap
+                    and modules.globals.live_smooth_tracking
+                    and det_interval > 1
+                    and async_swapper is not None
+                    and getattr(cached_target_face, "kps", None) is not None
+                )
+                if use_async_det:
+                    if async_detector is None:
+                        async_detector = _AsyncFaceDetector(detect_one_face_fast)
+                    has_det, det_face, kps_at_det = async_detector.take_result()
+                    if has_det:
+                        if det_face is None:
+                            cached_target_face = None
+                            tracker.reset()
+                        elif kps_at_det is not None and getattr(det_face, "kps", None) is not None:
+                            det_kps = np.asarray(det_face.kps, dtype=np.float32)
+                            iod = float(np.linalg.norm(det_kps[1] - det_kps[0]))
+                            delta = det_kps - kps_at_det
+                            if iod > 1e-3 and float(np.mean(np.linalg.norm(delta, axis=-1))) <= 1.8 * iod:
+                                corr = 0.5 * delta
+                                cached_target_face.kps = (
+                                    np.asarray(cached_target_face.kps, dtype=np.float32) + corr
+                                )
+                                bbox = getattr(cached_target_face, "bbox", None)
+                                if isinstance(bbox, np.ndarray) and bbox.shape == (4,):
+                                    shift = np.mean(corr, axis=0)
+                                    cached_target_face.bbox = bbox + np.array(
+                                        [shift[0], shift[1], shift[0], shift[1]],
+                                        dtype=bbox.dtype,
+                                    )
+                            else:
+                                cached_target_face = tracker.update_from_detection(
+                                    temp_frame, det_face
+                                )
+                    if cached_target_face is not None:
+                        cached_target_face = tracker.track_frame(
+                            temp_frame, cached_target_face
+                        )
+                        if (det_count % eff_det_interval == 0) or getattr(tracker, "needs_redetect", False):
+                            kps_cur = getattr(cached_target_face, "kps", None)
+                            if kps_cur is not None:
+                                async_detector.submit(
+                                    temp_frame, np.asarray(kps_cur, dtype=np.float32)
+                                )
+                elif (det_count % eff_det_interval == 0) or getattr(tracker, "needs_redetect", False):
                     if modules.globals.many_faces:
                         cached_target_face = None
-                        cached_many_faces = detect_many_faces_fast(temp_frame)
+                        detected_many = detect_many_faces_fast(temp_frame)
+                        if modules.globals.live_smooth_tracking:
+                            if detected_many:
+                                cached_many_faces = tracker.update_from_detection(
+                                    temp_frame, detected_many
+                                )
+                            else:
+                                cached_many_faces = None
+                                tracker.reset()
+                        else:
+                            cached_many_faces = detected_many
                     else:
-                        cached_target_face = detect_one_face_fast(temp_frame)
+                        detected_one = detect_one_face_fast(temp_frame)
                         cached_many_faces = None
+                        if modules.globals.live_smooth_tracking:
+                            if detected_one is not None:
+                                cached_target_face = tracker.update_from_detection(
+                                    temp_frame, detected_one
+                                )
+                            else:
+                                cached_target_face = None
+                                tracker.reset()
+                        else:
+                            cached_target_face = detected_one
+                elif modules.globals.live_smooth_tracking:
+                    if modules.globals.many_faces and cached_many_faces:
+                        cached_many_faces = tracker.track_frame(
+                            temp_frame, cached_many_faces
+                        )
+                    elif not modules.globals.many_faces and cached_target_face is not None:
+                        cached_target_face = tracker.track_frame(
+                            temp_frame, cached_target_face
+                        )
 
                 cached_faces = None
                 if cached_many_faces:
@@ -1774,8 +1976,11 @@ class _ProcessingWorker(QThread):
                 # from a fresh detection and a fresh async result.
                 cached_target_face = None
                 cached_many_faces = None
+                tracker.reset()
                 if async_swapper is not None:
                     async_swapper.clear()
+                if async_detector is not None:
+                    async_detector.clear()
                 for fp in frame_processors:
                     if fp.NAME == "DLC.FACE-ENHANCER":
                         if modules.globals.fp_ui["face_enhancer"]:
@@ -1787,6 +1992,9 @@ class _ProcessingWorker(QThread):
                     else:
                         temp_frame = fp.process_frame_v2(temp_frame)
 
+            elapsed_ms = (time.perf_counter() - t_proc_start) * 1000.0
+            proc_ms = elapsed_ms if proc_ms == 0.0 else (0.85 * proc_ms + 0.15 * elapsed_ms)
+
             current_time = time.time()
             frame_count += 1
             if current_time - prev_time >= fps_update_interval:
@@ -1796,9 +2004,16 @@ class _ProcessingWorker(QThread):
 
             if modules.globals.show_fps:
                 cv2.putText(
-                    temp_frame, f"FPS: {fps:.1f}", (10, 30),
+                    temp_frame, f"FPS: {fps:.1f} ({proc_ms:.1f}ms)", (10, 30),
                     cv2.FONT_HERSHEY_SIMPLEX, 1, (0, 255, 0), 2,
                 )
+
+            bridge = get_phone_bridge()
+            if bridge.is_running and modules.globals.phone_stream_output:
+                if isinstance(bridge, PhoneBridgeServer):
+                    bridge.push_processed_frame_async(temp_frame)
+                else:
+                    bridge.push_processed_frame(temp_frame)
 
             try:
                 self._pq.put_nowait(temp_frame)
@@ -1812,6 +2027,8 @@ class _ProcessingWorker(QThread):
                 except queue.Full:
                     pass
 
+        if async_detector is not None:
+            async_detector.close()
         if async_swapper is not None:
             async_swapper.close()
 
@@ -1840,7 +2057,10 @@ class WebcamPreviewWindow(QWidget):
         controls.setContentsMargins(12, 4, 12, 4)
         layout.addLayout(controls)
 
-        self._cap = VideoCapturer(camera_index)
+        if camera_index == PHONE_CAMERA_INDEX:
+            self._cap = PhoneVideoCapturer(camera_index)
+        else:
+            self._cap = VideoCapturer(camera_index)
         req_w, req_h = modules.globals.capture_resolution
         if not self._cap.start(req_w, req_h, 60):
             update_status("Failed to start camera")
@@ -1878,11 +2098,26 @@ class WebcamPreviewWindow(QWidget):
         if self._stop_event.is_set():
             self.close()
             return
-        try:
-            bgr_frame = self._processed_queue.get_nowait()
-        except queue.Empty:
+        bgr_frame = None
+        while True:
+            try:
+                bgr_frame = self._processed_queue.get_nowait()
+            except queue.Empty:
+                break
+        if bgr_frame is None:
             return
-        bgr_frame = fit_image_to_size(bgr_frame, self._image_label.width(), self._image_label.height())
+        lbl_w = self._image_label.width()
+        lbl_h = self._image_label.height()
+        fh, fw = bgr_frame.shape[:2]
+        fits_within_2px = (
+            lbl_w > 0
+            and lbl_h > 0
+            and fw <= lbl_w
+            and fh <= lbl_h
+            and (lbl_w - fw <= 2 or lbl_h - fh <= 2)
+        )
+        if not fits_within_2px:
+            bgr_frame = fit_image_to_size(bgr_frame, lbl_w, lbl_h)
         self._image_label.setPixmap(_bgr_to_qpixmap(bgr_frame))
 
     def closeEvent(self, event) -> None:
@@ -2181,13 +2416,250 @@ def close_mapper_window() -> None:
 
 def _close_live_windows() -> None:
     """Close every window that owns worker threads, so the threads stop."""
-    for win in (_WEBCAM_PREVIEW, _LIVE_MAPPER):
+    for win in (_WEBCAM_PREVIEW, _LIVE_MAPPER, _PHONE_DIALOG):
         if win is None:
             continue
         try:
             win.close()
         except Exception:
             pass
+
+
+class PhoneConnectDialog(QDialog):
+    """QR code & LAN status dialog for connecting a phone camera over Wi-Fi."""
+
+    def __init__(self, parent: Optional[QWidget] = None):
+        super().__init__(parent)
+        self.setObjectName("phoneConnectDialog")
+        _localize(self, "windowTitle", "Connect phone (QR)")
+        self.setMinimumWidth(420)
+
+        self._bridge = get_phone_bridge()
+        if not self._bridge.is_running:
+            self._bridge.start()
+        self._bridge._update_controls({
+            "mirror": bool(modules.globals.live_mirror),
+            "show_fps": bool(modules.globals.show_fps),
+            "color_match": bool(modules.globals.color_correction),
+            "opacity": float(getattr(modules.globals, "opacity", 1.0)),
+        })
+        self._bridge.set_source_upload_callback(self._handle_source_upload)
+        self._bridge.set_control_callback(self._handle_controls)
+
+        layout = QVBoxLayout(self)
+        layout.setSpacing(10)
+        layout.setContentsMargins(14, 14, 14, 14)
+
+        ip_row = QHBoxLayout()
+        ip_row.addWidget(_label("LAN IP:"))
+        self.cb_ip = _ComboBox()
+        self._ips = list_lan_ips()
+        self.cb_ip.addItems(self._ips)
+        self.cb_ip.currentIndexChanged.connect(self._refresh_qr)
+        _tip(self.cb_ip, "Select the Wi-Fi LAN IP address reachable from your phone")
+        ip_row.addWidget(self.cb_ip, 1)
+        layout.addLayout(ip_row)
+
+        qr_group = _group("Scan QR on your phone")
+        qr_layout = QVBoxLayout(qr_group)
+        qr_layout.setSpacing(8)
+
+        self.qr_label = QLabel()
+        self.qr_label.setFixedSize(240, 240)
+        self.qr_label.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+        self.qr_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.qr_label.setStyleSheet(
+            "background: #ffffff; border: 2px solid #56d9b9; border-radius: 8px; padding: 4px;"
+        )
+        qr_layout.addWidget(self.qr_label, alignment=Qt.AlignmentFlag.AlignCenter)
+
+        self.url_label = QLabel()
+        self.url_label.setWordWrap(True)
+        self.url_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.url_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.url_label.setObjectName("linkLabel")
+        self.url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        qr_layout.addWidget(self.url_label)
+
+        self.http_url_label = QLabel()
+        self.http_url_label.setWordWrap(True)
+        self.http_url_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.http_url_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.http_url_label.setObjectName("muted")
+        self.http_url_label.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+        qr_layout.addWidget(self.http_url_label)
+
+        self.hint_label = _label(
+            "Open the camera app on your phone and scan this QR code on the same Wi-Fi."
+        )
+        self.hint_label.setWordWrap(True)
+        self.hint_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.hint_label.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Minimum)
+        self.hint_label.setObjectName("muted")
+        qr_layout.addWidget(self.hint_label)
+        layout.addWidget(qr_group)
+
+        self.status_label = QLabel()
+        self.status_label.setObjectName("value")
+        self.status_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        layout.addWidget(self.status_label)
+
+        btn_row1 = QHBoxLayout()
+        self.btn_copy = _button("Copy link")
+        _tip(self.btn_copy, "Copy the phone connection URL to clipboard")
+        self.btn_copy.clicked.connect(self._on_copy_link)
+        self.btn_new_qr = _button("New QR")
+        _tip(self.btn_new_qr, "Generate a fresh security token and QR code")
+        self.btn_new_qr.clicked.connect(self._on_new_qr)
+        self.btn_stop = _button("Stop server")
+        self.btn_stop.setObjectName("stop")
+        _tip(self.btn_stop, "Stop the local phone bridge server")
+        self.btn_stop.clicked.connect(self._on_stop_server)
+        btn_row1.addWidget(self.btn_copy)
+        btn_row1.addWidget(self.btn_new_qr)
+        btn_row1.addWidget(self.btn_stop)
+        layout.addLayout(btn_row1)
+
+        self.btn_start_live = _button("Start Live with Phone")
+        self.btn_start_live.setObjectName("primary")
+        _tip(self.btn_start_live, "Select Phone Camera (QR Local) and start live face swap")
+        self.btn_start_live.clicked.connect(self._on_start_live)
+        layout.addWidget(self.btn_start_live)
+
+        self._poll_timer = QTimer(self)
+        self._poll_timer.timeout.connect(self._poll_status)
+        self._poll_timer.start(500)
+
+        self._refresh_qr()
+        self._poll_status()
+        self.adjustSize()
+        if _MAIN is not None:
+            _MAIN._refresh_cameras()
+
+    @staticmethod
+    def _handle_source_upload(data: bytes, filename: str) -> None:
+        ext = os.path.splitext(filename or "")[1].lower()
+        if ext not in modules.globals.IMAGE_EXTENSIONS:
+            ext = ".jpg"
+        target = os.path.join(tempfile.gettempdir(), f"deep_live_cam_phone_source{ext}")
+        with open(target, "wb") as f:
+            f.write(data)
+        if _BRIDGE is not None:
+            _BRIDGE.phoneSourceUploaded.emit(target)
+
+    @staticmethod
+    def _handle_controls(snapshot: dict) -> None:
+        if "mirror" in snapshot:
+            modules.globals.live_mirror = bool(snapshot["mirror"])
+        if "show_fps" in snapshot:
+            modules.globals.show_fps = bool(snapshot["show_fps"])
+        if "color_match" in snapshot:
+            modules.globals.color_correction = bool(snapshot["color_match"])
+        if "opacity" in snapshot:
+            try:
+                modules.globals.opacity = max(0.0, min(1.0, float(snapshot["opacity"])))
+            except (TypeError, ValueError):
+                pass
+
+    def _current_url(self) -> str:
+        ip = self.cb_ip.currentText() or None
+        return self._bridge.get_connect_url(ip=ip, prefer_https=True)
+
+    def _refresh_qr(self) -> None:
+        if not self._bridge.is_running:
+            return
+        url = self._current_url()
+        self.url_label.setText(url)
+        ip = self.cb_ip.currentText() or None
+        http_url = self._bridge.get_connect_url(ip=ip, prefer_https=False)
+        if http_url and http_url != url:
+            self.http_url_label.setText(_("HTTP / Cert setup: {url}").format(url=http_url))
+            self.http_url_label.show()
+        else:
+            self.http_url_label.hide()
+        png_bytes = generate_qr_png_bytes(url)
+        pixmap = QPixmap()
+        if pixmap.loadFromData(png_bytes, "PNG"):
+            scaled = pixmap.scaled(
+                240,
+                240,
+                Qt.AspectRatioMode.KeepAspectRatio,
+                Qt.TransformationMode.FastTransformation,
+            )
+            self.qr_label.setPixmap(scaled)
+
+    def _poll_status(self) -> None:
+        status = self._bridge.get_status()
+        if not status.get("running"):
+            self.status_label.setText(_("Server stopped"))
+            return
+        clients = status.get("clients", 0)
+        if status.get("streaming_camera"):
+            res = status.get("phone_resolution") or ""
+            pfps = status.get("phone_fps", 0.0)
+            self.status_label.setText(
+                _("Phone streaming: {res} @ {fps} FPS ({clients} connected)").format(
+                    res=res or "?", fps=pfps, clients=clients
+                )
+            )
+        elif clients > 0:
+            self.status_label.setText(
+                _("Phone connected ({clients} client) — waiting for camera").format(
+                    clients=clients
+                )
+            )
+        else:
+            self.status_label.setText(_("Waiting for phone connection..."))
+
+    def _on_copy_link(self) -> None:
+        url = self._current_url()
+        cb = QApplication.clipboard()
+        if cb is not None:
+            cb.setText(url)
+        update_status("Phone connection link copied")
+
+    def _on_new_qr(self) -> None:
+        self._bridge.regenerate_token()
+        self._refresh_qr()
+        update_status("Generated new QR code")
+
+    def _on_stop_server(self) -> None:
+        self._bridge.stop()
+        if _MAIN is not None:
+            _MAIN._refresh_cameras()
+        update_status("Phone bridge server stopped")
+        self.close()
+
+    def _on_start_live(self) -> None:
+        if not self._bridge.is_running:
+            self._bridge.start()
+        if _MAIN is None:
+            return
+        _MAIN._refresh_cameras()
+        if PHONE_CAMERA_INDEX in _MAIN._camera_indices:
+            idx = _MAIN._camera_indices.index(PHONE_CAMERA_INDEX)
+            _MAIN.cb_camera.setCurrentIndex(idx)
+        _MAIN._on_live()
+
+    def closeEvent(self, event) -> None:
+        timer = getattr(self, "_poll_timer", None)
+        if timer is not None:
+            timer.stop()
+        global _PHONE_DIALOG
+        if _PHONE_DIALOG is self:
+            _PHONE_DIALOG = None
+        event.accept()
+
+
+def _open_phone_connect_dialog(parent: Optional[QWidget] = None) -> PhoneConnectDialog:
+    global _PHONE_DIALOG
+    if _PHONE_DIALOG is not None and _PHONE_DIALOG.isVisible():
+        _PHONE_DIALOG.raise_()
+        _PHONE_DIALOG.activateWindow()
+        return _PHONE_DIALOG
+    _PHONE_DIALOG = PhoneConnectDialog(parent)
+    _PHONE_DIALOG.show()
+    return _PHONE_DIALOG
 
 
 class _Window:
@@ -2223,6 +2695,10 @@ def init(
         # the interpreter down without unwinding Qt. Destroying a running QThread
         # is fatal in Qt, so stop the live-preview workers before that happens.
         _close_live_windows()
+        try:
+            get_phone_bridge().stop()
+        except Exception:
+            pass
         return destroy(*args, **kwargs)
 
     _MAIN = MainWindow(start, _destroy_with_cleanup)
@@ -2230,5 +2706,6 @@ def init(
 
     # Route status updates onto the UI thread regardless of caller.
     _BRIDGE.statusChanged.connect(_MAIN.set_status)
+    _BRIDGE.phoneSourceUploaded.connect(_MAIN._load_source)
 
     return _Window(_APP, _MAIN)

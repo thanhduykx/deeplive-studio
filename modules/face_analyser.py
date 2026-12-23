@@ -1,7 +1,9 @@
 import os
 import shutil
 from typing import Any
+import cv2
 import insightface
+import numpy as np
 import threading
 
 import modules.globals
@@ -62,6 +64,13 @@ def get_face_analyser() -> Any:
                 det_size = _current_det_size()
                 analyser.prepare(ctx_id=0, det_size=det_size)
                 _optimize_det_model(analyser, providers, det_size)
+                # Warm up detection once so the first live frame avoids lazy
+                # kernel compilation stalls.
+                try:
+                    dummy = np.zeros((det_size[1], det_size[0], 3), dtype=np.uint8)
+                    analyser.det_model.detect(dummy, max_num=0, metric='default')
+                except Exception:
+                    pass
                 # Publish only after prepare()/optimize() complete, so a
                 # lock-free reader can never observe a half-built analyser
                 # (insightface fixes det shape at prepare() time).
@@ -196,6 +205,36 @@ def get_many_faces(frame: Frame) -> Any:
     except IndexError:
         return None
 
+def _detect_fast(frame: Frame) -> tuple:
+    fa = get_face_analyser()
+    det_size = _current_det_size()
+    h, w = frame.shape[:2]
+    scale = 1.0
+    det_frame = frame
+    if max(h, w) > 1280 and max(det_size) <= 640:
+        scale = 0.5
+        det_frame = cv2.resize(
+            frame,
+            (int(w * scale), int(h * scale)),
+            interpolation=cv2.INTER_LINEAR,
+        )
+
+    if _is_dml():
+        with modules.globals.dml_lock:
+            bboxes, kpss = fa.det_model.detect(det_frame, max_num=0, metric='default')
+    else:
+        bboxes, kpss = fa.det_model.detect(det_frame, max_num=0, metric='default')
+
+    if scale != 1.0 and bboxes.shape[0] > 0:
+        inv_scale = 1.0 / scale
+        bboxes = bboxes.copy()
+        bboxes[:, :4] *= inv_scale
+        if kpss is not None:
+            kpss = kpss.copy()
+            kpss *= inv_scale
+    return bboxes, kpss
+
+
 def detect_one_face_fast(frame: Frame) -> Any:
     """Detection-only — skips landmark and recognition models.
 
@@ -203,8 +242,7 @@ def detect_one_face_fast(frame: Frame) -> Any:
     ~10ms vs ~16ms for full get_one_face() at 1080p.
     """
     from insightface.app.common import Face
-    fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
+    bboxes, kpss = _detect_fast(frame)
     if bboxes.shape[0] == 0:
         return None
     idx = int(bboxes[:, 0].argmin())
@@ -214,8 +252,7 @@ def detect_one_face_fast(frame: Frame) -> Any:
 def detect_many_faces_fast(frame: Frame) -> Any:
     """Detection-only multi-face — skips landmark and recognition."""
     from insightface.app.common import Face
-    fa = get_face_analyser()
-    bboxes, kpss = fa.det_model.detect(frame, max_num=0, metric='default')
+    bboxes, kpss = _detect_fast(frame)
     if bboxes.shape[0] == 0:
         return None
     return [Face(bbox=bboxes[i, :4], kps=kpss[i], det_score=bboxes[i, 4])

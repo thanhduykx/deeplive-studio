@@ -2,6 +2,7 @@ import os
 import subprocess
 import sys
 import importlib
+import threading
 from concurrent.futures import ThreadPoolExecutor
 from types import ModuleType
 from typing import Any, List, Callable
@@ -14,6 +15,13 @@ import modules.globals
 from modules.face_analyser import get_one_face
 
 FRAME_PROCESSORS_MODULES: List[ModuleType] = []
+_FRAME_PROCESSORS_LOCK = threading.RLock()
+_PROCESSOR_ORDER = {
+    'face_swapper': 0,
+    'face_enhancer': 1,
+    'face_enhancer_gpen256': 2,
+    'face_enhancer_gpen512': 3,
+}
 FRAME_PROCESSORS_INTERFACE = [
     'pre_check',
     'pre_start',
@@ -45,41 +53,52 @@ def load_frame_processor_module(frame_processor: str) -> Any:
     return frame_processor_module
 
 
+def _sort_frame_processors_locked() -> None:
+    FRAME_PROCESSORS_MODULES.sort(
+        key=lambda mod: _PROCESSOR_ORDER.get(mod.__name__.split('.')[-1], 99)
+    )
+
+
 def get_frame_processors_modules(frame_processors: List[str]) -> List[ModuleType]:
     global FRAME_PROCESSORS_MODULES
 
-    if not FRAME_PROCESSORS_MODULES:
-        for frame_processor in frame_processors:
-            frame_processor_module = load_frame_processor_module(frame_processor)
-            FRAME_PROCESSORS_MODULES.append(frame_processor_module)
-    set_frame_processors_modules_from_ui(frame_processors)
-    return FRAME_PROCESSORS_MODULES
+    with _FRAME_PROCESSORS_LOCK:
+        if not FRAME_PROCESSORS_MODULES:
+            for frame_processor in frame_processors:
+                frame_processor_module = load_frame_processor_module(frame_processor)
+                FRAME_PROCESSORS_MODULES.append(frame_processor_module)
+            _sort_frame_processors_locked()
+        set_frame_processors_modules_from_ui(frame_processors)
+        return list(FRAME_PROCESSORS_MODULES)
 
 def set_frame_processors_modules_from_ui(frame_processors: List[str]) -> None:
     global FRAME_PROCESSORS_MODULES
-    current_processor_names = [proc.__name__.split('.')[-1] for proc in FRAME_PROCESSORS_MODULES]
+    with _FRAME_PROCESSORS_LOCK:
+        current_processor_names = [proc.__name__.split('.')[-1] for proc in FRAME_PROCESSORS_MODULES]
 
-    for frame_processor, state in modules.globals.fp_ui.items():
-        if state and frame_processor not in current_processor_names:
-            try:
-                frame_processor_module = load_frame_processor_module(frame_processor)
-                FRAME_PROCESSORS_MODULES.append(frame_processor_module)
-                if frame_processor not in modules.globals.frame_processors:
-                     modules.globals.frame_processors.append(frame_processor)
-            except SystemExit:
-                 print(f"Warning: Failed to load frame processor {frame_processor} requested by UI state.")
-            except Exception as e:
-                 print(f"Warning: Error loading frame processor {frame_processor} requested by UI state: {e}")
+        for frame_processor, state in modules.globals.fp_ui.items():
+            if state and frame_processor not in current_processor_names:
+                try:
+                    frame_processor_module = load_frame_processor_module(frame_processor)
+                    FRAME_PROCESSORS_MODULES.append(frame_processor_module)
+                    if frame_processor not in modules.globals.frame_processors:
+                         modules.globals.frame_processors.append(frame_processor)
+                except SystemExit:
+                     print(f"Warning: Failed to load frame processor {frame_processor} requested by UI state.")
+                except Exception as e:
+                     print(f"Warning: Error loading frame processor {frame_processor} requested by UI state: {e}")
 
-        elif not state and frame_processor in current_processor_names:
-            try:
-                module_to_remove = next((mod for mod in FRAME_PROCESSORS_MODULES if mod.__name__.endswith(f'.{frame_processor}')), None)
-                if module_to_remove:
-                    FRAME_PROCESSORS_MODULES.remove(module_to_remove)
-                if frame_processor in modules.globals.frame_processors:
-                    modules.globals.frame_processors.remove(frame_processor)
-            except Exception as e:
-                 print(f"Warning: Error removing frame processor {frame_processor}: {e}")
+            elif not state and frame_processor in current_processor_names:
+                try:
+                    module_to_remove = next((mod for mod in FRAME_PROCESSORS_MODULES if mod.__name__.endswith(f'.{frame_processor}')), None)
+                    if module_to_remove:
+                        FRAME_PROCESSORS_MODULES.remove(module_to_remove)
+                    if frame_processor in modules.globals.frame_processors:
+                        modules.globals.frame_processors.remove(frame_processor)
+                except Exception as e:
+                     print(f"Warning: Error removing frame processor {frame_processor}: {e}")
+
+        _sort_frame_processors_locked()
 
 def multi_process_frame(source_path: str, temp_frame_paths: List[str], process_frames: Callable[[str, List[str], Any], None], progress: Any = None) -> None:
     """Process frames in parallel with optimized batching and memory management."""

@@ -383,10 +383,12 @@ def _get_soft_alpha(size: int) -> np.ndarray:
         # show as a visible box on the face. An ellipse (axes 0.44*size) zeroes
         # the corners and the heavy blur feathers smoothly into the original.
         center = (size // 2, size // 2)
-        axes = (int(size * 0.44), int(size * 0.44))
+        axes = (int(size * 0.44), int(size * 0.46))
         mask = np.zeros((size, size), dtype=np.uint8)
         cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
-        mask = cv2.GaussianBlur(mask, (31, 31), 12)
+        k = max(3, int(round(size * 0.16)) | 1)
+        sigma = max(1.0, size * 0.055)
+        mask = cv2.GaussianBlur(mask, (k, k), sigma)
         _paste_cache['soft_alpha'] = mask  # uint8 [0, 255] — blended via cv2 SIMD ops
         _paste_cache['alpha_size'] = size
     return _paste_cache['soft_alpha']
@@ -536,28 +538,21 @@ def _fast_paste_back(target_img: Frame, bgr_fake: np.ndarray, aimg: np.ndarray, 
     crop_w, crop_h = x2p - x1p, y2p - y1p
 
     soft_alpha = _get_soft_alpha(face_h)
-    bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), borderMode=cv2.BORDER_REPLICATE)
+    interp_flag = cv2.INTER_CUBIC if crop_w > face_w * 1.15 else cv2.INTER_LINEAR
+    bgr_fake_crop = cv2.warpAffine(bgr_fake, IM_crop, (crop_w, crop_h), flags=interp_flag, borderMode=cv2.BORDER_REPLICATE)
     alpha_crop = cv2.warpAffine(soft_alpha, IM_crop, (crop_w, crop_h), borderValue=0)
     if forehead is not None:
         _fade_forehead(alpha_crop, y1p, forehead)
 
     target_crop = target_img[y1p:y2p, x1p:x2p]
 
-    if _HAS_TORCH_CUDA:
-        # Scale alpha to [0, 1] on device — cheaper to upload uint8 than float.
-        mask_t = torch.from_numpy(alpha_crop).cuda().float().mul_(1.0 / 255.0).unsqueeze(2)
-        fake_t = torch.from_numpy(bgr_fake_crop).float().cuda()
-        tgt_t = torch.from_numpy(target_crop).float().cuda()
-        blended = (mask_t * fake_t + (1.0 - mask_t) * tgt_t).to(torch.uint8).cpu().numpy()
-        target_img[y1p:y2p, x1p:x2p] = blended
-    else:
-        # Fused uint8 blend via cv2 SIMD — no float32 round-trip.
-        # Measured ~7-8× faster than the old numpy float32 path on a 1000×1000 crop.
-        alpha_3c = cv2.merge([alpha_crop, alpha_crop, alpha_crop])
-        inv_alpha = 255 - alpha_3c
-        a_fake = cv2.multiply(bgr_fake_crop, alpha_3c, scale=1.0 / 255.0)
-        a_tgt = cv2.multiply(target_crop, inv_alpha, scale=1.0 / 255.0)
-        target_img[y1p:y2p, x1p:x2p] = cv2.add(a_fake, a_tgt)
+    # Fused uint8 blend via cv2 SIMD — avoids synchronous CPU->CUDA->CPU copies
+    # on small face crops and has no float32 round-trip.
+    alpha_3c = cv2.merge([alpha_crop, alpha_crop, alpha_crop])
+    inv_alpha = 255 - alpha_3c
+    a_fake = cv2.multiply(bgr_fake_crop, alpha_3c, scale=1.0 / 255.0)
+    a_tgt = cv2.multiply(target_crop, inv_alpha, scale=1.0 / 255.0)
+    target_img[y1p:y2p, x1p:x2p] = cv2.add(a_fake, a_tgt)
 
     return target_img
 
@@ -599,6 +594,10 @@ def swap_face(source_face: Face, target_face: Face, temp_frame: Frame) -> Frame:
 
     if not isinstance(bgr_fake, np.ndarray):
         return temp_frame
+    if getattr(modules.globals, "color_correction", False) and M is not None:
+        fh, fw = bgr_fake.shape[:2]
+        target_aligned = cv2.warpAffine(frame, M, (fw, fh), borderValue=0.0)
+        bgr_fake = _match_face_color_lab(bgr_fake, target_aligned)
     return paste_swapped_face(temp_frame, bgr_fake, M, target_face)
 
 
@@ -830,6 +829,100 @@ def _put_latest(jobs: queue.Queue, job: Any) -> None:
                 pass
 
 
+_LATENT_CACHE: dict = {}
+_LATENT_CACHE_LOCK = threading.Lock()
+_LAB_MASK_CACHE: dict = {}
+_LAB_MASK_CACHE_LOCK = threading.Lock()
+_LAB_U8_MASK_CACHE: dict = {}
+_LAB_LUT_ARANGE = np.arange(256, dtype=np.float32)[:, None]
+_LAB_CHANNEL_WEIGHTS = np.array([0.55, 0.82, 0.82], dtype=np.float32)
+
+
+def _get_projected_latent(face_swapper: Any, source_face: Face) -> np.ndarray:
+    """Cache the normalized (1, 512) float32 projected latent per source_face."""
+    emb = source_face.normed_embedding
+    key = (id(face_swapper), id(source_face), float(emb[0]), float(emb[-1]))
+    with _LATENT_CACHE_LOCK:
+        cached = _LATENT_CACHE.get(key)
+        if cached is not None:
+            return cached
+    latent = emb.reshape((1, -1))
+    latent = np.dot(latent, face_swapper.emap)
+    latent /= np.linalg.norm(latent)
+    latent = np.ascontiguousarray(latent, dtype=np.float32)
+    with _LATENT_CACHE_LOCK:
+        if len(_LATENT_CACHE) > 32:
+            _LATENT_CACHE.clear()
+        _LATENT_CACHE[key] = latent
+    return latent
+
+
+def _get_lab_inner_u8_mask(h: int, w: int) -> np.ndarray:
+    """Cached uint8 mask (255 inside, 0 outside) over the inner face ellipse."""
+    key = (h, w)
+    with _LAB_MASK_CACHE_LOCK:
+        cached = _LAB_U8_MASK_CACHE.get(key)
+        if cached is not None:
+            return cached
+    mask = np.zeros((h, w), dtype=np.uint8)
+    center = (w // 2, h // 2)
+    axes = (max(1, int(w * 0.35)), max(1, int(h * 0.40)))
+    cv2.ellipse(mask, center, axes, 0, 0, 360, 255, -1)
+    with _LAB_MASK_CACHE_LOCK:
+        _LAB_U8_MASK_CACHE[key] = mask
+        _LAB_MASK_CACHE[key] = mask > 0
+    return mask
+
+
+def _get_lab_inner_mask(h: int, w: int) -> np.ndarray:
+    """Cached boolean mask over the inner face ellipse (axes=(0.35*w, 0.40*h))."""
+    key = (h, w)
+    with _LAB_MASK_CACHE_LOCK:
+        cached = _LAB_MASK_CACHE.get(key)
+        if cached is not None:
+            return cached
+    _get_lab_inner_u8_mask(h, w)
+    with _LAB_MASK_CACHE_LOCK:
+        return _LAB_MASK_CACHE[key]
+
+
+def _match_face_color_lab(bgr_fake: np.ndarray, target_aligned: np.ndarray) -> np.ndarray:
+    """Realtime masked LAB color & lighting match over the inner face ellipse."""
+    if bgr_fake.shape != target_aligned.shape or bgr_fake.ndim != 3:
+        return bgr_fake
+    h, w = bgr_fake.shape[:2]
+    if h == 0 or w == 0:
+        return bgr_fake
+    u8_mask = _get_lab_inner_u8_mask(h, w)
+    cy, cx = h // 2, w // 2
+    rx, ry = max(1, int(w * 0.35)), max(1, int(h * 0.40))
+    y0, y1 = max(0, cy - ry), min(h, cy + ry + 1)
+    x0, x1 = max(0, cx - rx), min(w, cx + rx + 1)
+    roi_mask = u8_mask[y0:y1, x0:x1]
+
+    fake_lab = cv2.cvtColor(bgr_fake, cv2.COLOR_BGR2LAB)
+    tgt_lab_roi = cv2.cvtColor(target_aligned[y0:y1, x0:x1], cv2.COLOR_BGR2LAB)
+
+    fake_mean, fake_std = cv2.meanStdDev(fake_lab[y0:y1, x0:x1], mask=roi_mask)
+    tgt_mean, tgt_std = cv2.meanStdDev(tgt_lab_roi, mask=roi_mask)
+
+    f_mean = fake_mean.ravel().astype(np.float32)
+    f_std = fake_std.ravel().astype(np.float32)
+    t_mean = tgt_mean.ravel().astype(np.float32)
+    t_std = tgt_std.ravel().astype(np.float32)
+
+    valid = f_std > 1e-5
+    ratio = np.where(valid, t_std / np.where(valid, f_std, 1.0), 1.0)
+    np.clip(ratio, 0.78, 1.28, out=ratio)
+
+    w_ch = _LAB_CHANNEL_WEIGHTS
+    scale = (1.0 - w_ch) + w_ch * ratio
+    bias = w_ch * (t_mean - f_mean * ratio) + 0.5
+    lut = np.clip(_LAB_LUT_ARANGE * scale + bias, 0.0, 255.0).astype(np.uint8)
+    blended_lab = cv2.LUT(fake_lab, lut.reshape(1, 256, 3))
+    return cv2.cvtColor(blended_lab, cv2.COLOR_LAB2BGR)
+
+
 def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -> np.ndarray:
     """Run the swap model on an already aligned crop, as INSwapper.get() does.
 
@@ -843,9 +936,7 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
         (face_swapper.input_mean,) * 3,
         swapRB=True,
     )
-    latent = source_face.normed_embedding.reshape((1, -1))
-    latent = np.dot(latent, face_swapper.emap)
-    latent /= np.linalg.norm(latent)
+    latent = _get_projected_latent(face_swapper, source_face)
     inputs = {face_swapper.input_names[0]: blob, face_swapper.input_names[1]: latent}
     session = face_swapper.session
     if isinstance(session, _CudaGraphSessionAdapter):
@@ -860,7 +951,10 @@ def _swap_aligned_face(face_swapper: Any, source_face: Face, aimg: np.ndarray) -
     else:
         pred = session.run(face_swapper.output_names, inputs)[0]
     bgr_fake = np.clip(255 * pred.transpose((0, 2, 3, 1))[0], 0, 255).astype(np.uint8)
-    return np.ascontiguousarray(bgr_fake[:, :, ::-1])
+    bgr_fake = np.ascontiguousarray(bgr_fake[:, :, ::-1])
+    if getattr(modules.globals, "color_correction", False):
+        bgr_fake = _match_face_color_lab(bgr_fake, aimg)
+    return bgr_fake
 
 
 # --- START: Mac M1-M5 Optimized Face Detection ---
@@ -906,9 +1000,11 @@ def apply_post_processing(current_frame: Frame, swapped_face_bboxes: List[np.nda
 
     sharpness_value = getattr(modules.globals, "sharpness", 0.0)
     enable_interpolation = getattr(modules.globals, "enable_interpolation", False)
+    interpolation_weight = getattr(modules.globals, "interpolation_weight", 0.2)
+    interp_active = enable_interpolation and 0 < interpolation_weight < 1
 
     # Skip copy when no post-processing is active
-    if sharpness_value <= 0.0 and not enable_interpolation:
+    if (sharpness_value <= 0.0 or not swapped_face_bboxes) and not interp_active:
         PREVIOUS_FRAME_RESULT = None
         return current_frame
 

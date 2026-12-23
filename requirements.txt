@@ -21,3 +21,5 @@ opennsfw2==0.18.0
 keras>=3.0.0
 protobuf>=6.33.5,<8
 pygrabber; sys_platform == 'win32'
+qrcode>=8.0
+cryptography>=43.0

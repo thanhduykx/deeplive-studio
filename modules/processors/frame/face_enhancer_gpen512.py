@@ -8,7 +8,7 @@ import modules.globals
 import modules.processors.frame.core
 from modules import imread_unicode, imwrite_unicode
 from modules.core import update_status
-from modules.face_analyser import get_one_face
+from modules.face_analyser import get_one_face, get_many_faces
 from modules.typing import Frame, Face
 from modules.utilities import (
     is_image,
@@ -100,7 +100,14 @@ def enhance_face(temp_frame: Frame, face: Face) -> Frame:
         return temp_frame
 
 
-def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:
+def _enhance_faces_in_frame(temp_frame: Frame, detected_faces=None) -> Frame:
+    if getattr(modules.globals, "many_faces", False):
+        faces = detected_faces if detected_faces is not None else get_many_faces(temp_frame)
+        if not faces:
+            return temp_frame
+        for face in faces:
+            temp_frame = enhance_face(temp_frame, face)
+        return temp_frame
     if detected_faces:
         target_face = detected_faces[0]
     else:
@@ -110,11 +117,12 @@ def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=No
     return enhance_face(temp_frame, target_face)
 
 
-def process_frame_v2(temp_frame: Frame) -> Frame:
-    target_face = get_one_face(temp_frame)
-    if target_face:
-        temp_frame = enhance_face(temp_frame, target_face)
-    return temp_frame
+def process_frame(source_face: Face | None, temp_frame: Frame, detected_faces=None) -> Frame:
+    return _enhance_faces_in_frame(temp_frame, detected_faces=detected_faces)
+
+
+def process_frame_v2(temp_frame: Frame, detected_faces=None) -> Frame:
+    return _enhance_faces_in_frame(temp_frame, detected_faces=detected_faces)
 
 
 def process_frames(

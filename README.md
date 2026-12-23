@@ -1,7 +1,7 @@
-<h1 align="center">Deep-Live-Cam 2.2</h1>
+<h1 align="center">DeepLive Studio</h1>
 
 <p align="center">
-  Real-time face swap and video deepfake with a single click and only a single image.
+  Bilingual desktop face-swap studio with real-time camera, image and video processing.
 </p>
 
 <p align="center">
@@ -12,7 +12,9 @@
   <img src="media/demo.gif" alt="Demo GIF" width="800">
 </p>
 
-##  Disclaimer
+DeepLive Studio is a community fork of [hacksider/Deep-Live-Cam](https://github.com/hacksider/Deep-Live-Cam), with English/Vietnamese UI and additional camera and media tools. Distributed under the original AGPL-3.0 license.
+
+## Disclaimer
 
 This deepfake software is designed to be a productive tool for the AI-generated media industry. It can assist artists in animating custom characters, creating engaging content, and even using models for clothing design.
 
@@ -48,7 +50,7 @@ venv\Scripts\python.exe run.py --execution-provider cuda
 
 The final runtime installation ensures the GPU binaries take precedence over the CPU binaries required by InsightFace. The NVIDIA driver must support CUDA 13.2. To explicitly start the interface in English, add `--lang en`; for Vietnamese, use `--lang vi`.
 
-## Pre-built Deep-Live-Cam 2.9 Ultimate!
+## Upstream Deep-Live-Cam Ultimate builds
 
 <p align="center">
   <a href="https://deeplivecam.net/index.php/quickstart">
@@ -84,7 +86,7 @@ The final runtime installation ensures the GPU binaries take precedence over the
   </a>
 </p>
 
-> **Ultimate** includes **30+ exclusive features**, performance optimizations, and **priority support** We only have a single official website which is https://deeplivecam.net . Please be careful on where you download other versions of this application aside from that website and this github repo.
+> **Ultimate** includes **30+ exclusive features**, performance optimizations, and **priority support** The upstream project publishes its commercial builds at https://deeplivecam.net. DeepLive Studio is the community source fork.
 
 Perfect if you want the fastest setup with **zero manual installation**, pre-configured dependencies, and optimized builds for every supported platform.
 
@@ -95,6 +97,18 @@ Perfect if you want the fastest setup with **zero manual installation**, pre-con
 3. Press live!
 
 ## Features & Uses - Everything is in real-time
+
+### Realtime Tracking & Performance
+
+- **Smooth tracking** (`live_smooth_tracking`, enabled by default in **Live Settings**): Uses Lucas-Kanade optical flow (`LiveFaceTracker`) between detection frames together with a 1-Euro landmark filter to eliminate bounding-box and keypoint jitter during fast head movement.
+- **CUDA & SIMD acceleration**: Caches projected source latents, uses CUDA `io_binding` with tight ROI-bounded crop paste-back for face enhancers (GFPGAN / GPEN-256 / GPEN-512), and blends via `cv2` SIMD uint8 operations.
+- **Live telemetry**: Enabling **Show FPS** overlays both effective FPS and exponential moving-average frame processing time (`FPS: XX.X (YY.Yms)`).
+
+### Local Phone QR Connection
+
+- Click **Live Settings → Connect phone (QR)** to start a local LAN HTTPS/WSS bridge (`PhoneBridgeServer`) and display a QR code.
+- Scan the QR code with any smartphone on the same Wi-Fi network to stream the phone's front/back camera as **Phone Camera (QR Local)**, view the swapped output in real time, upload a source face from the phone, and toggle live controls remotely.
+- Security: connections are restricted to private LAN IPv4 addresses and authenticated with a per-session token (use **New QR** to rotate the token or **Stop server** to shut down the bridge).
 
 ### Forehead adjustment
 
@@ -172,8 +186,8 @@ This is more likely to work on your computer but will be slower as it utilizes t
 **2. Clone the Repository**
 
 ```bash
-git clone --depth 1 https://github.com/hacksider/Deep-Live-Cam.git
-cd Deep-Live-Cam
+git clone https://github.com/thanhduykx/deeplive-studio.git
+cd deeplive-studio
 ```
 
 **3. Download the Models**
@@ -240,7 +254,7 @@ pip uninstall gfpgan -y
 pip install git+https://github.com/TencentARC/GFPGAN.git@master
 ```
 
-**Run:** If you don't have a GPU, you can run Deep-Live-Cam using `python run.py`. Note that initial execution will download models (~300MB).
+**Run:** If you don't have a GPU, you can run DeepLive Studio using `python run.py`. Note that initial execution will download models (~300MB).
 
 ### GPU Acceleration
 

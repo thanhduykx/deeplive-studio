@@ -157,14 +157,6 @@ def _align_face(
     return aligned_face, affine_matrix
 
 
-_HAS_TORCH_CUDA = False
-try:
-    import torch
-    if torch.cuda.is_available():
-        _HAS_TORCH_CUDA = True
-except ImportError:
-    pass
-
 # Cache the feathered mask — it's the same for every call at a given size
 _enhancer_cache: dict = {'mask': None, 'mask_size': 0}
 
@@ -232,21 +224,12 @@ def _paste_back(
 
     target_crop = frame[y1p:y2p, x1p:x2p]
 
-    if _HAS_TORCH_CUDA:
-        # Upload uint8 alpha — smaller transfer, scale on device.
-        mask_t = torch.from_numpy(inv_mask_crop).cuda().float().mul_(1.0 / 255.0).unsqueeze(2)
-        enhanced_t = torch.from_numpy(inv_restored_crop).float().cuda()
-        target_t = torch.from_numpy(target_crop).float().cuda()
-        blended = (mask_t * enhanced_t + (1.0 - mask_t) * target_t
-                   ).to(torch.uint8).cpu().numpy()
-        frame[y1p:y2p, x1p:x2p] = blended
-    else:
-        # Fused uint8 blend via cv2 SIMD — ~7× faster than the float32 round-trip.
-        alpha_3c = cv2.merge([inv_mask_crop, inv_mask_crop, inv_mask_crop])
-        inv_alpha = 255 - alpha_3c
-        a_enh = cv2.multiply(inv_restored_crop, alpha_3c, scale=1.0 / 255.0)
-        a_tgt = cv2.multiply(target_crop, inv_alpha, scale=1.0 / 255.0)
-        frame[y1p:y2p, x1p:x2p] = cv2.add(a_enh, a_tgt)
+    # Fused uint8 blend via cv2 SIMD — avoids synchronous CPU->CUDA->CPU copies.
+    alpha_3c = cv2.merge([inv_mask_crop, inv_mask_crop, inv_mask_crop])
+    inv_alpha = 255 - alpha_3c
+    a_enh = cv2.multiply(inv_restored_crop, alpha_3c, scale=1.0 / 255.0)
+    a_tgt = cv2.multiply(target_crop, inv_alpha, scale=1.0 / 255.0)
+    frame[y1p:y2p, x1p:x2p] = cv2.add(a_enh, a_tgt)
 
     return frame
 
@@ -286,6 +269,7 @@ _enh_live_cache: dict = {
     'enhanced_bgr': None,
     'affine_matrix': None,
     'align_size': 0,
+    'eye_center': None,
     'frame_count': 0,
 }
 _ENH_INTERVAL = 2  # run inference every N frames, paste cached result otherwise
@@ -339,6 +323,16 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
         if landmarks_5.shape[0] < 5:
             continue
 
+        eye_center = (landmarks_5[0] + landmarks_5[1]) * 0.5
+        if use_cache and not run_inference_this_frame:
+            prev_eye = _enh_live_cache.get('eye_center')
+            inter_ocular = float(np.linalg.norm(landmarks_5[1] - landmarks_5[0]))
+            if prev_eye is not None and inter_ocular > 1e-3:
+                if float(np.linalg.norm(eye_center - prev_eye)) > 1.5 * inter_ocular:
+                    _enh_live_cache['enhanced_bgr'] = None
+                    _enh_live_cache['eye_center'] = None
+                    run_inference_this_frame = True
+
         if run_inference_this_frame:
             aligned_face, affine_matrix = _align_face(
                 temp_frame, landmarks_5, output_size=align_size
@@ -368,6 +362,7 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                     _enh_live_cache['enhanced_bgr'] = enhanced_bgr
                     _enh_live_cache['affine_matrix'] = affine_matrix
                     _enh_live_cache['align_size'] = align_size
+                    _enh_live_cache['eye_center'] = eye_center.copy()
 
                 _paste_back(
                     temp_frame, enhanced_bgr, affine_matrix, output_size=align_size
@@ -376,14 +371,21 @@ def enhance_face(temp_frame: Frame, detected_faces=None) -> Frame:
                 print(f"{NAME}: Error enhancing a face: {e}")
                 continue
         else:
-            # Reuse cached enhanced face — just paste back onto current frame
+            # Reuse cached enhanced face — compute current frame's affine_matrix
+            # from landmarks_5 so moving faces do not ghost at a stale position.
             cached = _enh_live_cache
             if cached['enhanced_bgr'] is not None:
-                _paste_back(
-                    temp_frame, cached['enhanced_bgr'],
-                    cached['affine_matrix'],
-                    output_size=cached['align_size'],
+                scale = cached['align_size'] / 512.0
+                template = FFHQ_TEMPLATE_512 * scale
+                current_affine, _ = cv2.estimateAffinePartial2D(
+                    landmarks_5, template, method=cv2.LMEDS
                 )
+                if current_affine is not None:
+                    _paste_back(
+                        temp_frame, cached['enhanced_bgr'],
+                        current_affine,
+                        output_size=cached['align_size'],
+                    )
         if not many_faces_mode:
             break  # single-face live mode — only process first face
 
